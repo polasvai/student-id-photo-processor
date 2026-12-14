@@ -11,6 +11,7 @@ public class BatchProcessingWorker : BackgroundService, IBatchProcessingService
     private readonly Channel<BatchPhotoJob> _channel;
     private readonly ConcurrentDictionary<string, PhotoJobStatus> _jobs = new();
     private readonly ConcurrentDictionary<string, ConcurrentBag<string>> _batches = new();
+    private long _sequenceCounter;
 
     public event Action<PhotoJobStatus>? OnJobUpdated;
 
@@ -40,6 +41,7 @@ public class BatchProcessingWorker : BackgroundService, IBatchProcessingService
             BatchId = job.BatchId,
             FileName = job.FileName,
             OriginalSizeBytes = job.InputBytes.Length,
+            SequenceOrder = Interlocked.Increment(ref _sequenceCounter),
             Status = PhotoJobState.Queued,
             StatusMessage = "Waiting in processing queue..."
         };
@@ -74,7 +76,7 @@ public class BatchProcessingWorker : BackgroundService, IBatchProcessingService
             }
         }
 
-        return list.OrderBy(j => j.CreatedAt).ToList();
+        return list.OrderBy(j => j.SequenceOrder).ToList();
     }
 
     public byte[]? GetJobResult(string jobId)

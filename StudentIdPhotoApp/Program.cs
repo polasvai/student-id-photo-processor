@@ -40,6 +40,7 @@ builder.Services.AddHostedService(sp => sp.GetRequiredService<OnnxModelBootstrap
 builder.Services.AddSingleton<IFaceCropService, FaceCropService>();
 builder.Services.AddSingleton<IBackgroundRemovalService, BackgroundRemovalService>();
 builder.Services.AddSingleton<IPhotoPipelineService, PhotoPipelineService>();
+builder.Services.AddSingleton<ISheetSplitterService, SheetSplitterService>();
 
 // Register Batch Processing Queue & Background Worker
 builder.Services.AddSingleton<BatchProcessingWorker>();

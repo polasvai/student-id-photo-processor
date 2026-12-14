@@ -11,15 +11,18 @@ public class PhotoBatchController : ControllerBase
 {
     private readonly IBatchProcessingService _batchService;
     private readonly IOnnxModelBootstrapper _bootstrapper;
+    private readonly ISheetSplitterService _sheetSplitter;
     private readonly ILogger<PhotoBatchController> _logger;
 
     public PhotoBatchController(
         IBatchProcessingService batchService,
         IOnnxModelBootstrapper bootstrapper,
+        ISheetSplitterService sheetSplitter,
         ILogger<PhotoBatchController> logger)
     {
         _batchService = batchService;
         _bootstrapper = bootstrapper;
+        _sheetSplitter = sheetSplitter;
         _logger = logger;
     }
 
@@ -45,7 +48,9 @@ public class PhotoBatchController : ControllerBase
         [FromForm] int? jpegQuality,
         [FromForm] int? targetDpi,
         [FromForm] double? headroomRatio,
-        [FromForm] double? faceHeightMultiplier)
+        [FromForm] double? faceHeightMultiplier,
+        [FromForm] bool? applyAiBackgroundRemoval,
+        [FromForm] bool? autoFixRotation)
     {
         if (files == null || files.Count == 0)
         {
@@ -53,17 +58,7 @@ public class PhotoBatchController : ControllerBase
         }
 
         var batchId = Guid.NewGuid().ToString("N")[..12];
-        var options = new ProcessingOptions
-        {
-            TargetWidth = targetWidth is > 0 ? targetWidth.Value : 300,
-            TargetHeight = targetHeight is > 0 ? targetHeight.Value : 300,
-            BgColorHex = string.IsNullOrWhiteSpace(bgColorHex) ? "#F4F4F4" : bgColorHex.Trim(),
-            OutputJpeg = outputJpeg ?? true,
-            JpegQuality = jpegQuality is > 0 ? jpegQuality.Value : 95,
-            TargetDpi = targetDpi is > 0 ? targetDpi.Value : 300,
-            HeadroomRatio = headroomRatio is > 0 ? headroomRatio.Value : 0.45,
-            FaceHeightMultiplier = faceHeightMultiplier is > 0 ? faceHeightMultiplier.Value : 2.35
-        };
+        var options = BuildOptions(targetWidth, targetHeight, bgColorHex, outputJpeg, jpegQuality, targetDpi, headroomRatio, faceHeightMultiplier, applyAiBackgroundRemoval, autoFixRotation);
 
         var enqueuedJobs = new List<object>();
 
@@ -103,6 +98,111 @@ public class PhotoBatchController : ControllerBase
             jobs = enqueuedJobs
         });
     }
+
+    [HttpPost("split-sheet")]
+    [RequestSizeLimit(500 * 1024 * 1024)]
+    public async Task<IActionResult> SplitSheetAndProcess(
+        [FromForm] List<IFormFile> files,
+        [FromForm] int? targetWidth,
+        [FromForm] int? targetHeight,
+        [FromForm] string? bgColorHex,
+        [FromForm] bool? outputJpeg,
+        [FromForm] int? jpegQuality,
+        [FromForm] int? targetDpi,
+        [FromForm] double? headroomRatio,
+        [FromForm] double? faceHeightMultiplier,
+        [FromForm] bool? applyAiBackgroundRemoval,
+        [FromForm] bool? autoFixRotation,
+        CancellationToken cancellationToken)
+    {
+        if (files == null || files.Count == 0)
+        {
+            return BadRequest(new { error = "No sheet image files uploaded." });
+        }
+
+        var batchId = Guid.NewGuid().ToString("N")[..12];
+        var options = BuildOptions(targetWidth, targetHeight, bgColorHex, outputJpeg, jpegQuality, targetDpi, headroomRatio, faceHeightMultiplier, applyAiBackgroundRemoval, autoFixRotation);
+        var ext = options.OutputJpeg ? ".jpg" : ".png";
+
+        var enqueuedJobs = new List<object>();
+        var nextNumber = 1;
+
+        foreach (var file in files)
+        {
+            if (file.Length == 0) continue;
+
+            using var memoryStream = new MemoryStream();
+            await file.CopyToAsync(memoryStream, cancellationToken);
+            var sheetBytes = memoryStream.ToArray();
+
+            var extractedPhotos = await _sheetSplitter.ExtractPhotosFromSheetAsync(sheetBytes, cancellationToken);
+            foreach (var photo in extractedPhotos)
+            {
+                var numericFileName = $"{nextNumber}{ext}";
+                nextNumber++;
+
+                var job = new BatchPhotoJob
+                {
+                    JobId = Guid.NewGuid().ToString("N")[..16],
+                    BatchId = batchId,
+                    FileName = numericFileName,
+                    InputBytes = photo.ImageBytes,
+                    Options = options
+                };
+
+                await _batchService.EnqueueJobAsync(job, cancellationToken);
+
+                enqueuedJobs.Add(new
+                {
+                    jobId = job.JobId,
+                    fileName = job.FileName,
+                    index = nextNumber - 1,
+                    appliedRotationDegrees = photo.AppliedRotationDegrees,
+                    faceDetected = photo.FaceDetected
+                });
+            }
+        }
+
+        if (enqueuedJobs.Count == 0)
+        {
+            return BadRequest(new { error = "Could not detect any individual photos on the uploaded sheet image." });
+        }
+
+        _logger.LogInformation("Sheet-Split Batch {BatchId} created with {Count} numbered photos (1..{Max}).",
+            batchId, enqueuedJobs.Count, nextNumber - 1);
+
+        return Ok(new
+        {
+            batchId,
+            totalExtracted = enqueuedJobs.Count,
+            options,
+            jobs = enqueuedJobs
+        });
+    }
+
+    private static ProcessingOptions BuildOptions(
+        int? targetWidth,
+        int? targetHeight,
+        string? bgColorHex,
+        bool? outputJpeg,
+        int? jpegQuality,
+        int? targetDpi,
+        double? headroomRatio,
+        double? faceHeightMultiplier,
+        bool? applyAiBackgroundRemoval,
+        bool? autoFixRotation) => new()
+    {
+        TargetWidth = targetWidth is > 0 ? targetWidth.Value : 300,
+        TargetHeight = targetHeight is > 0 ? targetHeight.Value : 300,
+        BgColorHex = string.IsNullOrWhiteSpace(bgColorHex) ? "#F4F4F4" : bgColorHex.Trim(),
+        OutputJpeg = outputJpeg ?? true,
+        JpegQuality = jpegQuality is > 0 ? jpegQuality.Value : 95,
+        TargetDpi = targetDpi is > 0 ? targetDpi.Value : 300,
+        HeadroomRatio = headroomRatio is > 0 ? headroomRatio.Value : 0.45,
+        FaceHeightMultiplier = faceHeightMultiplier is > 0 ? faceHeightMultiplier.Value : 2.35,
+        ApplyAiBackgroundRemoval = applyAiBackgroundRemoval ?? true,
+        AutoFixRotation = autoFixRotation ?? true
+    };
 
     [HttpGet("status/{batchId}")]
     public IActionResult GetStatus(string batchId)

@@ -37,23 +37,91 @@ public class PhotoPipelineService : IPhotoPipelineService
         // Fix orientation from mobile camera EXIF metadata
         originalImage.Mutate(ctx => ctx.AutoOrient());
 
-        _logger.LogInformation("Image loaded successfully. Size: {W}x{H}", originalImage.Width, originalImage.Height);
+        // Optional AI face orientation correction (fixes 90/180/270 deg upside-down scans)
+        Image<Rgba32>? orientedImage = null;
+        var workingSource = originalImage;
+        if (options.AutoFixRotation)
+        {
+            orientedImage = _faceCropService.AutoOrientByFace(originalImage, out var appliedRotation);
+            if (appliedRotation != 0)
+            {
+                _logger.LogInformation("Auto-rotated photo by {Deg}° based on face orientation.", appliedRotation);
+                workingSource = orientedImage;
+            }
+            else
+            {
+                orientedImage.Dispose();
+                orientedImage = null;
+            }
+        }
 
-        // Step 3: Smart Face & Shoulder Cropping
-        using var croppedImage = _faceCropService.CropToStudentIdFrame(originalImage, options);
+        try
+        {
+            _logger.LogInformation("Image loaded successfully. Size: {W}x{H}", workingSource.Width, workingSource.Height);
+
+            // Step 3: Smart Face & Shoulder Cropping
+            using var croppedImage = _faceCropService.CropToStudentIdFrame(workingSource, options);
+
+            var targetSize = new SixLabors.ImageSharp.Size(options.TargetWidth, options.TargetHeight);
+            var resizeOptions = new ResizeOptions
+            {
+                Size = targetSize,
+                Sampler = KnownResamplers.Lanczos3,
+                Mode = ResizeMode.Stretch
+            };
+
+            using var outputImage = await BuildOutputImageAsync(croppedImage, options, resizeOptions, cancellationToken);
+
+            // Apply DPI resolution metadata (Standard ID print quality e.g., 300 DPI)
+            if (options.TargetDpi > 0)
+            {
+                outputImage.Metadata.HorizontalResolution = options.TargetDpi;
+                outputImage.Metadata.VerticalResolution = options.TargetDpi;
+                outputImage.Metadata.ResolutionUnits = SixLabors.ImageSharp.Metadata.PixelResolutionUnit.PixelsPerInch;
+            }
+
+            // Encode as high-quality JPEG or PNG
+            using var outputStream = new MemoryStream();
+            if (options.OutputJpeg)
+            {
+                var quality = Math.Clamp(options.JpegQuality, 50, 100);
+                var encoder = new JpegEncoder { Quality = quality };
+                await outputImage.SaveAsJpegAsync(outputStream, encoder, cancellationToken);
+            }
+            else
+            {
+                var encoder = new PngEncoder();
+                await outputImage.SaveAsPngAsync(outputStream, encoder, cancellationToken);
+            }
+
+            return outputStream.ToArray();
+        }
+        finally
+        {
+            orientedImage?.Dispose();
+        }
+    }
+
+    private async Task<Image<Rgba32>> BuildOutputImageAsync(
+        Image<Rgba32> croppedImage,
+        ProcessingOptions options,
+        ResizeOptions resizeOptions,
+        CancellationToken cancellationToken)
+    {
+        if (!options.ApplyAiBackgroundRemoval)
+        {
+            // Clean crop mode: preserve original background, just resize smoothly to target dimensions
+            if (croppedImage.Width != options.TargetWidth || croppedImage.Height != options.TargetHeight)
+            {
+                return croppedImage.Clone(ctx => ctx.Resize(resizeOptions));
+            }
+            return croppedImage.Clone();
+        }
 
         // Step 4: Background Removal / Mask Generation
         using var mask = await _bgRemovalService.GenerateMaskAsync(croppedImage, cancellationToken);
 
         // Step 5: Resize both to target dimensions using high quality Lanczos3
-        var targetSize = new SixLabors.ImageSharp.Size(options.TargetWidth, options.TargetHeight);
-        var resizeOptions = new ResizeOptions
-        {
-            Size = targetSize,
-            Sampler = KnownResamplers.Lanczos3,
-            Mode = ResizeMode.Stretch
-        };
-
         if (croppedImage.Width != options.TargetWidth || croppedImage.Height != options.TargetHeight)
         {
             croppedImage.Mutate(ctx => ctx.Resize(resizeOptions));
@@ -70,7 +138,7 @@ public class PhotoPipelineService : IPhotoPipelineService
         var bgG = bgColor.G;
         var bgB = bgColor.B;
 
-        using var compositedImage = new Image<Rgba32>(options.TargetWidth, options.TargetHeight);
+        var compositedImage = new Image<Rgba32>(options.TargetWidth, options.TargetHeight);
 
         compositedImage.ProcessPixelRows(croppedImage, mask, (outAccessor, fgAccessor, maskAccessor) =>
         {
@@ -94,29 +162,7 @@ public class PhotoPipelineService : IPhotoPipelineService
             }
         });
 
-        // Apply DPI resolution metadata (Standard ID print quality e.g., 300 DPI)
-        if (options.TargetDpi > 0)
-        {
-            compositedImage.Metadata.HorizontalResolution = options.TargetDpi;
-            compositedImage.Metadata.VerticalResolution = options.TargetDpi;
-            compositedImage.Metadata.ResolutionUnits = SixLabors.ImageSharp.Metadata.PixelResolutionUnit.PixelsPerInch;
-        }
-
-        // Encode as high-quality JPEG or PNG
-        using var outputStream = new MemoryStream();
-        if (options.OutputJpeg)
-        {
-            var quality = Math.Clamp(options.JpegQuality, 50, 100);
-            var encoder = new JpegEncoder { Quality = quality };
-            await compositedImage.SaveAsJpegAsync(outputStream, encoder, cancellationToken);
-        }
-        else
-        {
-            var encoder = new PngEncoder();
-            await compositedImage.SaveAsPngAsync(outputStream, encoder, cancellationToken);
-        }
-
-        return outputStream.ToArray();
+        return compositedImage;
     }
 
     private static Rgba32 ParseColor(string hex)

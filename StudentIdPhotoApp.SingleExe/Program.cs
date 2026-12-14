@@ -12,7 +12,7 @@ namespace StudentIdPhotoApp.SingleExe;
 
 static class Program
 {
-    private const string Version = "1.0.1";
+    private const string Version = "1.1.0";
     private const string AppUrl = "http://localhost:5209";
     private static Process? _serverProcess;
     private static NotifyIcon? _trayIcon;

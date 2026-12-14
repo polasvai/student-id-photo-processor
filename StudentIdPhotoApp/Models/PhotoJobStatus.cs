@@ -23,6 +23,7 @@ public class PhotoJobStatus
     public string? StatusMessage { get; set; }
     public long OriginalSizeBytes { get; set; }
     public long OutputSizeBytes { get; set; }
+    public long SequenceOrder { get; set; }
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
     public DateTime? CompletedAt { get; set; }
 

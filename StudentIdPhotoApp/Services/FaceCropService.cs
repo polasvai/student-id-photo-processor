@@ -59,16 +59,118 @@ public class FaceCropService : IFaceCropService, IDisposable
 
     public FaceBoundingBox? DetectPrimaryFace(Image<Rgba32> image)
     {
-        // For performance and detector stability on very high-res mobile photos (e.g. 4000x3000),
-        // we scale the detection image if max dimension > 1280
+        var faces = DetectAllFaces(image, scoreThreshold: 0.5f);
+        if (faces.Count == 0)
+        {
+            return null;
+        }
+
+        var bestFace = faces.OrderByDescending(f => f.Width * f.Height).First();
+        _logger.LogInformation("Detected primary face at ({X:F0},{Y:F0}) size {W:F0}x{H:F0} (score: {Score:F2})",
+            bestFace.X, bestFace.Y, bestFace.Width, bestFace.Height, bestFace.Score);
+        return bestFace;
+    }
+
+    public IReadOnlyList<FaceBoundingBox> DetectAllFaces(Image<Rgba32> image, float scoreThreshold = 0.55f)
+    {
+        return DetectFacesWithLandmarks(image, scoreThreshold, requireUprightLandmarks: false)
+            .Select(r => r.Box)
+            .ToList();
+    }
+
+    public IReadOnlyList<OrientedFaceDetection> DetectAllFacesMultiOrientation(Image<Rgba32> image, float scoreThreshold = 0.55f)
+    {
+        var candidates = new List<OrientedFaceDetection>();
+        var rotations = new[] { 0, 180, 90, 270 };
+
+        foreach (var rot in rotations)
+        {
+            using var rotated = rot == 0
+                ? image.Clone()
+                : image.Clone(ctx => ctx.Rotate(ToRotateMode(rot)));
+
+            var detected = DetectFacesWithLandmarks(rotated, scoreThreshold, requireUprightLandmarks: true);
+            foreach (var item in detected)
+            {
+                var mapped = MapBoxBackToOriginal(item.Box, image.Width, image.Height, rot);
+                // Small bonus for upright (0 deg) when scores tie closely
+                candidates.Add(new OrientedFaceDetection(
+                    mapped.X,
+                    mapped.Y,
+                    mapped.Width,
+                    mapped.Height,
+                    mapped.Score,
+                    rot));
+            }
+        }
+
+        // Non-maximum suppression across orientations: keep strongest detection per physical face
+        var sorted = candidates
+            .OrderByDescending(c => c.Score + (c.UprightRotationDegrees == 0 ? 0.05f : 0f))
+            .ToList();
+
+        var final = new List<OrientedFaceDetection>();
+        foreach (var cand in sorted)
+        {
+            var overlaps = final.Any(existing => ComputeIoU(existing, cand) > 0.30f);
+            if (!overlaps)
+            {
+                final.Add(cand);
+            }
+        }
+
+        return final;
+    }
+
+    public Image<Rgba32> AutoOrientByFace(Image<Rgba32> image, out int appliedRotationDegrees)
+    {
+        // Fast path: check 0 degrees first; if strong upright face is present, no need to test other rotations
+        var uprightFaces = DetectFacesWithLandmarks(image, 0.55f, requireUprightLandmarks: true);
+        if (uprightFaces.Count > 0 && uprightFaces.Max(f => f.Box.Score) >= 0.70f)
+        {
+            appliedRotationDegrees = 0;
+            return image.Clone();
+        }
+
+        int bestRot = 0;
+        float bestScore = uprightFaces.Count > 0 ? uprightFaces.Max(f => f.Box.Score) : 0f;
+
+        foreach (var rot in new[] { 180, 90, 270 })
+        {
+            using var rotated = image.Clone(ctx => ctx.Rotate(ToRotateMode(rot)));
+            var detected = DetectFacesWithLandmarks(rotated, 0.55f, requireUprightLandmarks: true);
+            if (detected.Count > 0)
+            {
+                var topScore = detected.Max(f => f.Box.Score);
+                if (topScore > bestScore + 0.05f)
+                {
+                    bestScore = topScore;
+                    bestRot = rot;
+                }
+            }
+        }
+
+        appliedRotationDegrees = bestRot;
+        return bestRot == 0
+            ? image.Clone()
+            : image.Clone(ctx => ctx.Rotate(ToRotateMode(bestRot)));
+    }
+
+    private sealed record LandmarkFace(FaceBoundingBox Box, bool IsUpright);
+
+    private List<LandmarkFace> DetectFacesWithLandmarks(Image<Rgba32> image, float scoreThreshold, bool requireUprightLandmarks)
+    {
+        var results = new List<LandmarkFace>();
+
+        // Scale down very large images so YuNet stays fast and stable
         var maxDim = Math.Max(image.Width, image.Height);
         var scale = 1.0;
         var detectWidth = image.Width;
         var detectHeight = image.Height;
 
-        if (maxDim > 1280)
+        if (maxDim > 1600)
         {
-            scale = 1280.0 / maxDim;
+            scale = 1600.0 / maxDim;
             detectWidth = (int)Math.Round(image.Width * scale);
             detectHeight = (int)Math.Round(image.Height * scale);
         }
@@ -76,7 +178,7 @@ public class FaceCropService : IFaceCropService, IDisposable
         var detector = GetDetector(detectWidth, detectHeight);
         if (detector == null)
         {
-            return null;
+            return results;
         }
 
         try
@@ -91,12 +193,8 @@ public class FaceCropService : IFaceCropService, IDisposable
 
             if (facesMat.Rows == 0)
             {
-                _logger.LogInformation("No faces detected by YuNet. Falling back to top-weighted framing.");
-                return null;
+                return results;
             }
-
-            FaceBoundingBox? bestFace = null;
-            var maxArea = 0f;
 
             for (var i = 0; i < facesMat.Rows; i++)
             {
@@ -104,11 +202,27 @@ public class FaceCropService : IFaceCropService, IDisposable
                 var y = facesMat.At<float>(i, 1);
                 var w = facesMat.At<float>(i, 2);
                 var h = facesMat.At<float>(i, 3);
+                var rightEyeX = facesMat.At<float>(i, 4);
+                var rightEyeY = facesMat.At<float>(i, 5);
+                var leftEyeX = facesMat.At<float>(i, 6);
+                var leftEyeY = facesMat.At<float>(i, 7);
+                var rightMouthY = facesMat.At<float>(i, 11);
+                var leftMouthY = facesMat.At<float>(i, 13);
                 var score = facesMat.At<float>(i, 14);
 
-                if (score < 0.5f || w <= 0 || h <= 0) continue;
+                if (score < scoreThreshold || w <= 0 || h <= 0) continue;
 
-                // Scale coordinates back to original image dimensions
+                var eyeMidY = (rightEyeY + leftEyeY) * 0.5f;
+                var mouthMidY = (rightMouthY + leftMouthY) * 0.5f;
+                var eyeDx = Math.Abs(leftEyeX - rightEyeX);
+                var eyeDy = Math.Abs(leftEyeY - rightEyeY);
+                var isUpright = (eyeMidY < mouthMidY) && (eyeDx >= eyeDy * 0.8f);
+
+                if (requireUprightLandmarks && !isUpright)
+                {
+                    continue;
+                }
+
                 if (scale < 1.0)
                 {
                     x = (float)(x / scale);
@@ -117,28 +231,50 @@ public class FaceCropService : IFaceCropService, IDisposable
                     h = (float)(h / scale);
                 }
 
-                var area = w * h;
-                // Prioritize the largest/most prominent face in the frame
-                if (area > maxArea)
-                {
-                    maxArea = area;
-                    bestFace = new FaceBoundingBox(x, y, w, h, score);
-                }
+                results.Add(new LandmarkFace(new FaceBoundingBox(x, y, w, h, score), isUpright));
             }
-
-            if (bestFace != null)
-            {
-                _logger.LogInformation("Detected primary face at ({X:F0},{Y:F0}) size {W:F0}x{H:F0} (score: {Score:F2})", 
-                    bestFace.X, bestFace.Y, bestFace.Width, bestFace.Height, bestFace.Score);
-            }
-
-            return bestFace;
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Error during face detection inference.");
-            return null;
         }
+
+        return results;
+    }
+
+    private static RotateMode ToRotateMode(int degrees) => degrees switch
+    {
+        90 => RotateMode.Rotate90,
+        180 => RotateMode.Rotate180,
+        270 => RotateMode.Rotate270,
+        _ => RotateMode.None
+    };
+
+    private static FaceBoundingBox MapBoxBackToOriginal(FaceBoundingBox box, int origW, int origH, int rotationDegrees)
+    {
+        return rotationDegrees switch
+        {
+            180 => new FaceBoundingBox(origW - (box.X + box.Width), origH - (box.Y + box.Height), box.Width, box.Height, box.Score),
+            90 => new FaceBoundingBox(box.Y, origH - (box.X + box.Width), box.Height, box.Width, box.Score),
+            270 => new FaceBoundingBox(origW - (box.Y + box.Height), box.X, box.Height, box.Width, box.Score),
+            _ => box
+        };
+    }
+
+    private static float ComputeIoU(OrientedFaceDetection a, OrientedFaceDetection b)
+    {
+        var x1 = Math.Max(a.X, b.X);
+        var y1 = Math.Max(a.Y, b.Y);
+        var x2 = Math.Min(a.X + a.Width, b.X + b.Width);
+        var y2 = Math.Min(a.Y + a.Height, b.Y + b.Height);
+
+        if (x2 <= x1 || y2 <= y1) return 0f;
+
+        var inter = (x2 - x1) * (y2 - y1);
+        var areaA = a.Width * a.Height;
+        var areaB = b.Width * b.Height;
+        var union = areaA + areaB - inter;
+        return union > 0 ? inter / union : 0f;
     }
 
     public Rectangle CalculateCropBox(int imgWidth, int imgHeight, FaceBoundingBox? face, ProcessingOptions options)

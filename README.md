@@ -38,10 +38,12 @@ Processing hundreds or thousands of student ID photos every semester is typicall
 ## ✨ Key Features
 
 - **⚡ High-Throughput Batch Processing:** Upload 1 to 200+ photos at once (supports JPEG, PNG, WEBP).
-- **🆔 Exact Filename Preservation:** Crucial for schools and universities—preserves filenames like `2024001.jpg` without appending suffixes.
+- **✂️ Multi-Photo Sheet Splitter (Auto-Number 1, 2, 3...):** Upload a scanned photo sheet containing multiple ID photos. Automatically detects, crops, deskews tilted cards, fixes upside-down (`180°`/`90°`/`270°`) portraits using YuNet landmark orientation, trims scanner borders, and names extracted photos sequentially (`1.jpg`, `2.jpg`, `3.jpg`, ...).
+- **📐 Flexible Photo Size Presets & Units:** Quick presets for **300×300 px**, **Passport (35×45 mm)**, **Passport BD (40×50 mm)**, **Stamp Size (20×25 mm)**, **2in × 2in**, or **Custom Size** in `px`, `in`, or `mm` (automatically scales with Print DPI).
+- **🆔 Exact Filename Preservation:** Crucial for schools and universities—preserves original Student ID filenames like `2024001.jpg` without appending suffixes in individual batch mode.
 - **🖨️ Print-Ready DPI Embedding:** Injects resolution metadata (`300 DPI` for print lab standards, `600 DPI` for ultra-fine cards, or `72 DPI` for web).
 - **🤖 YuNet ONNX Face Detection:** Ultra-fast, lightweight face detection that accurately finds faces even with glasses, masks, head angles, or varying skin tones.
-- **✂️ RMBG-1.4 Neural Background Removal:** Accurately masks fine strands of hair and subtle clothing edges.
+- **✨ RMBG-1.4 Neural Background Removal:** Accurately masks fine strands of hair and subtle clothing edges (can also be toggled off for Clean Crop mode to preserve original studio backgrounds).
 - **🎨 Custom Background Controls:**
   - Presets: Off-White (`#F4F4F4`), Pure White (`#FFFFFF`), Light Blue (`#EBF4FA`).
   - Interactive HTML5 Color Picker & Hex input for custom institutional colors.
@@ -68,27 +70,28 @@ StudentIdPhotoApp.sln
 │   ├── Services/
 │   │   ├── IOnnxModelBootstrapper.cs      # Contract for model integrity verification
 │   │   ├── OnnxModelBootstrapper.cs       # BackgroundService auto-downloading YuNet & RMBG-1.4
-│   │   ├── IFaceCropService.cs            # Face detection & framing contract
-│   │   ├── FaceCropService.cs             # YuNet ONNX face detection & smart cropping math
-│   │   ├── IBackgroundRemovalService.cs   # Neural segmentation contract
-│   │   ├── BackgroundRemovalService.cs    # Singleton ONNX RMBG-1.4 inference & alpha matte
-│   │   ├── IPhotoPipelineService.cs       # Pipeline orchestrator contract
-│   │   ├── PhotoPipelineService.cs        # EXIF -> Crop -> BG Removal -> Compositing -> Lanczos3
-│   │   ├── IBatchProcessingService.cs     # Queue & batch status manager contract
-│   │   └── BatchProcessingWorker.cs       # Channel-driven BackgroundService worker
+│   │   ├── IFaceCropService.cs            // Face detection & framing contract
+│   │   ├── FaceCropService.cs             // YuNet ONNX face detection, multi-orientation & smart framing
+│   │   ├── ISheetSplitterService.cs       // Scanned photo sheet extraction contract
+│   │   ├── SheetSplitterService.cs        // Hybrid OpenCV + YuNet sheet splitter & deskewer
+│   │   ├── IBackgroundRemovalService.cs   // Neural segmentation contract
+│   │   ├── BackgroundRemovalService.cs    // Singleton ONNX RMBG-1.4 inference & alpha matte
+│   │   ├── IPhotoPipelineService.cs       // Pipeline orchestrator contract
+│   │   ├── PhotoPipelineService.cs        // EXIF -> Auto-Orient -> Crop -> BG Removal -> Resize -> DPI
+│   │   ├── IBatchProcessingService.cs     // Queue & batch status manager contract
+│   │   └── BatchProcessingWorker.cs       // Channel-driven BackgroundService worker
 │   ├── Controllers/
-│   │   └── PhotoBatchController.cs        # REST API (Upload, Status, Preview, Single/Batch Download)
+│   │   └── PhotoBatchController.cs        // REST API (Upload, Split-Sheet, Status, Preview, ZIP)
 │   ├── Components/
-│   │   └── Pages/Index.razor              # Modern Blazor drag-and-drop dashboard
+│   │   └── Pages/Index.razor              // Modern Blazor dashboard with Batch & Sheet Splitter modes
 │   └── wwwroot/
 │       └── models/                        # Pre-bundled local ONNX models (.onnx)
 ├── StudentIdPhotoApp.DesktopLauncher/     # Portable 1-click Windows Desktop Launcher
-│   └── Program.cs                         # Silent server bootstrap + chromeless Edge app window
+│   └── Program.cs                         # Silent server bootstrap + System Tray + Edge app window
+├── StudentIdPhotoApp.SingleExe/           # All-in-one single-file portable Windows executable
+│   └── Program.cs                         # Extracts bundled runtime & AI models + Tray management
 └── StudentIdPhotoApp.Tests/               # Automated unit & integration tests
-    ├── FaceCropServiceTests.cs            # Framing boundary verification
-    ├── ProcessingOptionsTests.cs          # Validation and defaults
-    ├── PhotoPipelineServiceTests.cs       # End-to-end image processing tests
-    └── BatchPhotoControllerTests.cs       # REST API endpoint tests
+    └── PipelineTests.cs                   # Framing, Size Presets, Sheet Splitter & API tests
 ```
 
 ---
@@ -202,6 +205,7 @@ server {
 | Method | Endpoint | Description |
 |---|---|---|
 | `POST` | `/api/batch/upload` | Multipart upload for 1–200+ photos. Returns `batchId`. |
+| `POST` | `/api/batch/split-sheet` | Upload multi-photo sheet(s); separates, auto-rotates & numbers them `1, 2, 3...`. |
 | `GET` | `/api/batch/status/{batchId}` | Polls batch progress (counts of queued, processing, completed, failed). |
 | `GET` | `/api/batch/preview/{jobId}` | Returns processed image stream for browser thumbnail rendering. |
 | `GET` | `/api/batch/download-single/{jobId}` | Downloads individual student photo with exact original filename. |
